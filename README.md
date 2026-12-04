@@ -5,7 +5,7 @@ Extracts the 1240k SNP panel from a CRAM file and saves it as a 23andMe-format t
 ## What you need
 - Windows (64-bit)
 - Your `.cram` file
-- `1240k.snp` (6 columns, hg19 positions)
+- `1240k.snp` (6 columns, hg19 positions) (can be found here: https://dataverse.harvard.edu/file.xhtml?fileId=13994514&version=14.0)
 - An internet connection on the first run, and several GB of free disk space
 
 You can either **download the ready-made .exe** (option A) or **build it yourself** (option B).
