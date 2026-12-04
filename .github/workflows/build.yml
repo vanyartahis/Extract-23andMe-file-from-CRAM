@@ -1,0 +1,45 @@
+name: Build exe
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-bcftools
+            mingw-w64-ucrt-x86_64-htslib
+            mingw-w64-ucrt-x86_64-samtools
+
+      - name: Collect programs and DLLs
+        shell: msys2 {0}
+        run: |
+          mkdir bin
+          for t in bcftools samtools htsfile bgzip tabix; do
+            cp /ucrt64/bin/$t.exe bin/
+          done
+          for f in bin/*.exe /ucrt64/bin/hts*.dll; do
+            ldd "$f" | awk '$3 ~ /ucrt64/ {print $3}' | xargs -r -I{} cp {} bin/
+          done
+          cp /ucrt64/bin/*hts*.dll bin/
+          for t in bcftools samtools htsfile bgzip tabix; do ./bin/$t.exe --version; done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the executable
+        run: |
+          pip install pyinstaller pyliftover truststore
+          pyinstaller --onefile --windowed --name Extract1240k --add-binary "bin/*;bin" extract1240k.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Extract1240k
+          path: dist/Extract1240k.exe
