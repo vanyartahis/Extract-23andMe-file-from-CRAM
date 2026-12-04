@@ -1,4 +1,5 @@
 """Extract 1240k panel genotypes from a CRAM file (hg19/GRCh37 or hg38)."""
+import collections
 import gzip
 import os
 import queue
@@ -25,6 +26,9 @@ SNP_CODES = {"23": "X", "24": "Y"}
 COMP = str.maketrans("ACGT", "TGCA")
 MIN_DP = 3  # below this depth the genotype is treated as missing
 CACHE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Extract1240k"
+MT_NAMES = ("MT", "chrM", "chrMT", "M")
+MT_LENGTH = 16569  # rCRS, the numbering used by 23andMe
+Y_PAR = ((10001, 2649520), (59034050, 59363566))
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -67,19 +71,21 @@ def read_header(cram):
     if not build:
         raise RuntimeError("Unrecognised reference genome (neither hg19 nor hg38).")
     b37 = md5.get(pref + "3") == B37_CHR3_M5
-    return build, pref, set(lengths), b37
+    return build, pref, lengths, b37
 
 
-def get_reference(build, pref, b37, log):
-    """FASTA with chromosomes 1-22, X, Y only, named as in the CRAM."""
+def get_reference(build, pref, b37, mt, log):
+    """FASTA with chromosomes 1-22, X, Y and MT, named as in the CRAM."""
     source = "hs37d5" if b37 else build
-    fasta = CACHE / f"{source}_{pref or 'nochr'}.fa"
+    fasta = CACHE / f"{source}_{pref or 'nochr'}_{mt or 'noMT'}.fa"
     if fasta.exists():
         return fasta
     url = B37_URL if b37 else f"{UCSC}/{build}/bigZips/{build}.fa.gz"
     gz = download(url, CACHE / f"{source}.fa.gz", log)
     log("Preparing the reference genome...")
     wanted = {("" if b37 else "chr") + c: pref + c for c in CHROMS}
+    if mt:
+        wanted["MT" if b37 else "chrM"] = mt
     part = fasta.with_name(fasta.name + ".part")
     keep = False
     with gzip.open(gz, "rt") as src, open(part, "w", newline="\n") as out:
@@ -185,7 +191,50 @@ def call_haploid(cram, fasta, chrom, sites, tmp, rng):
                 yield pos, rng.choice(bases) * 2
 
 
-def extract(cram, snp_file, log, haploid=True):
+def consensus(cram, fasta, chrom, ref_seq, tmp):
+    """Every covered position of a haploid chromosome: yields (position, base).
+
+    The most frequent base wins; ties are left out.
+    """
+    with open(Path(tmp) / "consensus.err", "w+") as err:
+        p = subprocess.Popen(
+            [tool("samtools"), "mpileup", "-B", "-q", "30", "-Q", "30", "-r", chrom,
+             "-f", str(fasta), cram],
+            stdout=subprocess.PIPE, stderr=err, text=True, creationflags=NOWIN)
+        for line in p.stdout:
+            x = line.rstrip("\n").split("\t")
+            pos = int(x[1])
+            ref = ref_seq[pos - 1].upper()
+            top = collections.Counter(pileup_bases(x[4], ref)).most_common(2)
+            if top and (len(top) == 1 or top[0][1] > top[1][1]):
+                yield pos, top[0][0]
+        if p.wait():
+            err.seek(0)
+            raise RuntimeError(err.read()[-1500:])
+
+
+def y_rows(cram, fasta, chrom, ref_seq, tmp, build, ids, log):
+    """Full Y chromosome in GRCh37 positions, without the PAR regions."""
+    lift = None
+    if build == "hg38":
+        from pyliftover import LiftOver
+        chain = download(f"{UCSC}/hg38/liftOver/hg38ToHg19.over.chain.gz",
+                         CACHE / "hg38ToHg19.over.chain.gz", log)
+        lift = LiftOver(str(chain))
+    for pos, base in consensus(cram, fasta, chrom, ref_seq, tmp):
+        if lift:
+            hit = lift.convert_coordinate("chrY", pos - 1)
+            if not hit or hit[0][0] != "chrY":
+                continue
+            pos = hit[0][1] + 1
+            if hit[0][2] == "-":
+                base = base.translate(COMP)
+        if any(start <= pos <= end for start, end in Y_PAR):
+            continue
+        yield ids.get(pos, f"i_Y_{pos}"), "Y", pos, base
+
+
+def extract(cram, snp_file, log, haploid=True, full=True):
     CACHE.mkdir(parents=True, exist_ok=True)
     if not (Path(cram + ".crai").exists() or Path(cram).with_suffix(".crai").exists()):
         log("Creating the .crai index (this may take several minutes)...")
@@ -197,7 +246,8 @@ def extract(cram, snp_file, log, haploid=True):
     log(f"The CRAM is aligned to {'GRCh37' if b37 else build}.")
     snps = read_snps(snp_file)
     mapped = map_positions(snps, build, pref, log)
-    fasta = get_reference(build, pref, b37, log)
+    mt = next((n for n in MT_NAMES if n in contigs), None)
+    fasta = get_reference(build, pref, b37, mt, log)
 
     wanted = {}
     for i, m in enumerate(mapped):
@@ -291,7 +341,7 @@ def extract(cram, snp_file, log, haploid=True):
     rows = []
     for s, g in zip(snps, letters):
         rsid, chrom, pos = s[0], s[1], s[3]
-        if g == "--" or (chrom == "Y" and not male):
+        if g == "--" or (chrom == "Y" and (full or not male)):
             continue
         # in males, X (outside the PAR regions) and Y have a single letter
         par = chrom == "X" and (60001 <= pos <= 2699520
@@ -303,7 +353,7 @@ def extract(cram, snp_file, log, haploid=True):
         else:
             g = "".join(sorted(g))
         rows.append((CHROMS.index(chrom), pos, rsid, chrom, g))
-    if not rows:
+    if not rows and not full:
         raise RuntimeError("No genotypes extracted: check your files.")
 
     out = Path(cram).with_name(Path(cram).stem
@@ -315,13 +365,50 @@ def extract(cram, snp_file, log, haploid=True):
         f.write("# rsid\tchromosome\tposition\tgenotype\n")
         for _, pos, rsid, chrom, g in sorted(rows):
             f.write(f"{rsid}\t{chrom}\t{pos}\t{g}\n")
-    log(f"Done: {len(rows):,} SNPs out of {len(snps):,}. File saved: {out}")
+        total = len(rows)
+        if full:
+            total += write_full(f, cram, fasta, build, pref, contigs, mt,
+                                snps, male, log)
+    log(f"Done: {total:,} lines written. File saved: {out}")
+
+
+def write_full(f, cram, fasta, build, pref, contigs, mt, snps, male, log):
+    """Append the whole Y (males only) and the whole mtDNA to the output."""
+    y = pref + "Y"
+    counts = {"Y": 0, "MT": 0}
+    ids = {s[3]: s[0] for s in snps if s[1] == "Y"}
+    use_y = male and y in contigs
+    use_mt = mt is not None and contigs[mt] == MT_LENGTH
+    if not male:
+        log("No Y chromosome detected: Y-DNA not added.")
+    if not use_mt:
+        log("mtDNA not added: the CRAM does not use the rCRS reference (16569 bp).")
+    with tempfile.TemporaryDirectory() as tmp:
+        seqs = {n: q for n, q in read_fasta(fasta)
+                if (use_y and n == y) or (use_mt and n == mt)}
+        if use_mt and len(seqs.get(mt, "")) != MT_LENGTH:
+            use_mt = False
+            log("mtDNA not added: the downloaded reference has a different mtDNA.")
+        if use_y:
+            log("Reading the whole Y chromosome (this takes a while)...")
+            for rsid, chrom, pos, g in y_rows(cram, fasta, y, seqs[y], tmp,
+                                              build, ids, log):
+                f.write(f"{rsid}\t{chrom}\t{pos}\t{g}\n")
+                counts["Y"] += 1
+        if use_mt:
+            log("Reading the whole mtDNA...")
+            for pos, base in consensus(cram, fasta, mt, seqs[mt], tmp):
+                f.write(f"i_MT_{pos}\tMT\t{pos}\t{base}\n")
+                counts["MT"] += 1
+    log(f"Y positions: {counts['Y']:,}; mtDNA positions: {counts['MT']:,} "
+        f"of {MT_LENGTH:,}.")
+    return counts["Y"] + counts["MT"]
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Extract 1240k from CRAM - version 6")
+        self.title("Extract 1240k from CRAM - version 7")
         self.resizable(False, False)
         self.messages = queue.Queue()
         self.cram = tk.StringVar()
@@ -332,12 +419,16 @@ class App(tk.Tk):
         ttk.Checkbutton(self, text="Pseudo-haploid (recommended below 10x)",
                         variable=self.haploid).grid(row=2, column=0, columnspan=2,
                                                     padx=8, sticky="w")
+        self.full = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self, text="Add full Y-DNA and mtDNA (large file)",
+                        variable=self.full).grid(row=3, column=0, columnspan=2,
+                                                 padx=8, sticky="w")
         self.button = ttk.Button(self, text="Extract", command=self.start)
         self.button.grid(row=2, column=2, pady=6)
         self.bar = ttk.Progressbar(self, mode="indeterminate")
-        self.bar.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8)
+        self.bar.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8)
         self.box = tk.Text(self, width=80, height=12, state="disabled")
-        self.box.grid(row=4, column=0, columnspan=3, padx=8, pady=8)
+        self.box.grid(row=5, column=0, columnspan=3, padx=8, pady=8)
         self.after(200, self.poll)
 
     def row(self, n, label, var, pattern):
@@ -360,10 +451,11 @@ class App(tk.Tk):
         self.bar.start()
 
         haploid = self.haploid.get()
+        full = self.full.get()
 
         def work():
             try:
-                extract(cram, snp, lambda m: self.messages.put(("log", m)), haploid)
+                extract(cram, snp, lambda m: self.messages.put(("log", m)), haploid, full)
                 self.messages.put(("end", "Extraction complete."))
             except Exception as e:
                 self.messages.put(("error", str(e)))

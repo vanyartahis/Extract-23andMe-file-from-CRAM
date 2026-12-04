@@ -27,7 +27,8 @@ You can either **download the ready-made .exe** (option A) or **build it yoursel
 1. Open `Extract1240k.exe`.
 2. Click **Browse** to select your `.cram` file, then your `1240k.snp` file.
 3. Leave **Pseudo-haploid** ticked for low coverage (below 10x).
-4. Click **Extract** and wait. The result is saved in the same folder as the `.cram`.
+4. Leave **Add full Y-DNA and mtDNA** ticked to include them.
+5. Click **Extract** and wait. The result is saved in the same folder as the `.cram`.
 
 - The first run downloads the reference genome, which may take a while.
 - A missing `.crai` index is created automatically; the CRAM must be coordinate-sorted and its folder writable.
@@ -37,6 +38,10 @@ You can either **download the ready-made .exe** (option A) or **build it yoursel
 - `*_23andMe_pseudohaploid.txt`: one random read per SNP, so every genotype looks homozygous.
 - `*_23andMe.txt` (box unticked): diploid calls, at least 3 reads per SNP. Unreliable for heterozygotes at low coverage.
 - SNPs with no call are omitted. Sex is estimated from Y coverage.
+- With **Add full Y-DNA and mtDNA** ticked, every covered position of the Y chromosome (males only, PAR excluded) and of the mtDNA is added, including positions matching the reference. The most frequent base is used; ties and uncovered positions are omitted. Custom IDs start with `i_`.
+- The full Y can add millions of lines. Many upload sites may reject such a large file; untick the box for them.
+- At low coverage many Y positions rest on a single read and can contain errors.
+- mtDNA is added only if the CRAM uses the rCRS reference (16569 bp), as GRCh37 (hs37d5) and hg38 do.
 - qpAdm / ADMIXTOOLS need EIGENSTRAT or PLINK files, which this program does not produce.
 
 ## Troubleshooting
